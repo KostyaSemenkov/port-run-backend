@@ -32,6 +32,10 @@ LOG = logging.getLogger("port-run")
 
 
 def connect():
+    dsn = os.environ.get("DATABASE_URL")
+    if dsn:
+        return psycopg2.connect(dsn, connect_timeout=3,
+                                options="-c statement_timeout=5000 -c lock_timeout=4000")
     return psycopg2.connect(
         dbname=os.environ.get("PGDATABASE", "portrun"),
         host=os.environ.get("PGHOST", "/var/run/postgresql"),
@@ -585,4 +589,4 @@ def application():
 
 
 if __name__ == "__main__":
-    web.run_app(application(), host="0.0.0.0", port=8000)
+    web.run_app(application(), host="0.0.0.0", port=int(os.environ.get("PORT", "8080")))

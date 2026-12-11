@@ -8,6 +8,7 @@ ENV PGHOST=/var/run/postgresql \
     PGUSER=postgres \
     PGDATABASE=portrun \
     PGDATA=/var/lib/postgresql/data/cluster \
+    PORT=8080 \
     PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1
 
@@ -16,6 +17,6 @@ COPY server.py world.json ./
 COPY entrypoint.sh /usr/local/bin/start-game
 
 USER postgres
-EXPOSE 8000
+EXPOSE 8080
 STOPSIGNAL SIGTERM
 ENTRYPOINT ["/bin/bash", "/usr/local/bin/start-game"]

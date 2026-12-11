@@ -1,6 +1,10 @@
 #!/bin/bash
 set -eu
 
+if [[ -n "${DATABASE_URL:-}" ]]; then
+    exec python3 /app/server.py
+fi
+
 postgres_pid=
 api_pid=
 
