@@ -22,11 +22,14 @@ async def play(base_url, receipt, resume):
         if resume:
             assert profile["token"] == welcome["token"], "Profile was lost"
         profile["token"] = welcome["token"]
+        ground = []
 
         async def state():
+            nonlocal ground
             while True:
                 packet = await socket.receive_json(timeout=5)
                 if packet["type"] == "state":
+                    ground = packet["cargo"]
                     driver = next(p for p in packet["players"] if p["id"] == welcome["id"])
                     return driver, packet["mission"]
 
@@ -67,13 +70,17 @@ async def play(base_url, receipt, resume):
             async with http.get(base_url + "/api/world") as response:
                 world = await response.json()
             stops = {s["id"]: s for s in world["stops"]}
-            start = stops[mission["target"]]
+            assert mission is None and len(ground) == 3
+            start = stops["dispatch"]
+            assert start in ground
             assert math.hypot(driver["x"] - start["x"], driver["y"] - start["y"]) <= 52, (
                 "Run on an empty test server so the first driver starts at dispatch")
             await pulse()
             _, mission = await wait_for(lambda p, m: m["phase"] == "dropoff")
+            assert len(ground) == 3 and start not in ground
             reward = mission["reward"]
             target = stops[mission["target"]]
+            assert target["id"] in world["deliveryStops"] and target not in ground
             # Exit and re-enter the parked vehicle, then complete a route on foot.
             for mode in ("foot", "car", "foot"):
                 await pulse()
@@ -85,7 +92,8 @@ async def play(base_url, receipt, resume):
             await walk_axis("x", target["x"])
             await walk_axis("y", target["y"])
             await pulse()
-            driver, _ = await wait_for(lambda p, m: p["deliveries"] == 1 and m["phase"] == "pickup")
+            driver, _ = await wait_for(lambda p, m: p["deliveries"] == 1 and m is None)
+            assert len(ground) == 3 and target not in ground
             assert driver["score"] == reward and reward > 0
             profile.update(score=driver["score"], deliveries=driver["deliveries"])
             # Test receipt contains the bearer token; create a private file.

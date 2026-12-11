@@ -88,6 +88,12 @@
     {"id":"yard","name":"Контейнерный двор","x":1850,"y":900},
     {"id":"kiosk","name":"Почтовый павильон","x":1000,"y":1565}
   ],
+  "deliveryStops": ["customs", "rail", "market", "arcade", "kiosk"],
+  "weaponSpawns": [
+    {"id":"smg-north","weapon":"smg","x":1000,"y":540},
+    {"id":"smg-west","weapon":"smg","x":600,"y":900},
+    {"id":"mg-east","weapon":"machinegun","x":1800,"y":1260}
+  ],
   "spawns": [
     {"x":980,"y":874,"angle":0},
     {"x":1032,"y":874,"angle":0},

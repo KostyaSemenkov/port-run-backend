@@ -33,6 +33,9 @@ async def verify(base_url):
         assert len(ids) == 10
         all_visible = lambda msg: (msg["type"] == "state" and {p["id"] for p in msg["players"]} == ids)
         states = await asyncio.gather(*(until(ws, all_visible) for ws, _ in connections))
+        shared_cargo = {item["id"] for item in states[0]["cargo"]}
+        assert len(shared_cargo) == 3
+        assert all({item["id"] for item in state["cargo"]} == shared_cargo for state in states)
         _, refused = await join(prefix + "-11")
         assert refused["code"] == "full", refused
 

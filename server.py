@@ -19,9 +19,15 @@ from aiohttp import WSMsgType, web
 CAPACITY = 10
 TICK = 1 / 20
 INTERACTION_RADIUS = 52
+GROUND_CARGO_COUNT = 3
+MAX_HP = 4
+SHOT_INTERVALS = {"pistol": .50, "smg": .25, "machinegun": .125}
+WEAPON_LEVELS = tuple(SHOT_INTERVALS)
+WEAPON_RESPAWN = 12
+CAR_RESPAWN = 3
 COLORS = ("#ffae46", "#7ee5d5", "#ff7196", "#78baff", "#b58cff",
           "#e8d765", "#ff8e69", "#83d66e", "#d4c7ff", "#ef85d4")
-CONTROL_KEYS = ("up", "down", "left", "right", "brake", "action")
+CONTROL_KEYS = ("up", "down", "left", "right", "brake", "action", "fire")
 LOG = logging.getLogger("port-run")
 
 
@@ -110,14 +116,15 @@ class Driver:
     speed: float = 0.0
     mode: str = "car"
     controls: dict = field(default_factory=dict)
-    pickup: dict = field(default_factory=dict)
-    destination: dict = field(default_factory=dict)
-    phase: str = "pickup"
-    reward: int = 0
-    job: str = ""
-    risky: bool = False
+    cargo: dict | None = None
     paying: bool = False
     protected_until: float = 0.0
+    spawn_shield_until: float = 0.0
+    hp: int = MAX_HP
+    weapon: str = "pistol"
+    next_shot: float = 0.0
+    respawn_at: float = 0.0
+    hit_until: float = 0.0
     notice: str = ""
     latest: dict = field(default_factory=dict)
     updated: asyncio.Event = field(default_factory=asyncio.Event)
@@ -128,17 +135,30 @@ class Driver:
     def park(self):
         self.car_x, self.car_y, self.car_angle = self.x, self.y, self.angle
 
-    def state(self):
+    def state(self, now):
         return {
             "id": self.id, "name": self.name, "color": self.color, "mode": self.mode,
             "x": round(self.x, 2), "y": round(self.y, 2), "angle": round(self.angle, 4),
             "speed": round(self.speed, 1), "score": self.score, "deliveries": self.deliveries,
             "carX": round(self.car_x, 2), "carY": round(self.car_y, 2), "carAngle": round(self.car_angle, 4),
+            "hp": self.hp, "weapon": self.weapon, "shield": now < self.spawn_shield_until,
+            "hit": now < self.hit_until, "respawnIn": max(0, math.ceil(self.respawn_at - now)),
         }
 
-    @property
-    def target(self):
-        return self.pickup if self.phase == "pickup" else self.destination
+    def mission(self):
+        if self.cargo is None:
+            return None
+        return {"phase": "dropoff", "target": self.cargo["destination"]["id"],
+                "reward": self.cargo["reward"], "risky": self.cargo["risky"]}
+
+
+@dataclass
+class Shot:
+    owner: str
+    x: float
+    y: float
+    angle: float
+    remaining: float = 480
 
 
 def street_projection(world, point):
@@ -192,7 +212,7 @@ class Patrol:
             return math.hypot(self.x - d.x, self.y - d.y)
 
         candidates = [d for d in room.drivers.values()
-                      if d.risky and d.phase == "dropoff" and not d.paying and now > d.protected_until
+                      if d.cargo and d.cargo["risky"] and not d.paying and now > d.protected_until
                       and distance(d) < (680 if d.id == self.chasing else 420)]
         driver = min(candidates, key=distance, default=None)
         chase_id = driver.id if driver else None
@@ -218,7 +238,7 @@ class Patrol:
                 self.y += remaining * dy / length
                 remaining = 0
         if driver and distance(driver) <= 23:
-            room.assign_job(driver)
+            driver.cargo = None
             driver.protected_until = now + 5
             driver.notice = "Патруль перехватил груз. Заберите новый заказ."
             self.chasing = None
@@ -232,6 +252,13 @@ class Room:
         self.world = world
         self.drivers = {}
         self.pending = set()
+        delivery_ids = set(world["deliveryStops"])
+        self.pickup_stops = [s for s in world["stops"] if s["id"] not in delivery_ids]
+        self.delivery_stops = [s for s in world["stops"] if s["id"] in delivery_ids]
+        self.ground_cargo = {}
+        self.weapon_ready_at = {}
+        self.shots = []
+        self.refill_cargo()
         xs, ys = world["roadsX"], world["roadsY"]
         loops = [
             [(xs[0], ys[1]), (xs[3], ys[1]), (xs[3], ys[-2]), (xs[0], ys[-2])],
@@ -239,20 +266,28 @@ class Room:
         ]
         self.patrols = [Patrol(f"patrol-{i+1}", loop) for i, loop in enumerate(loops)]
 
-    def assign_job(self, driver):
-        # Pick an accessible first marker. Subsequent pickups start at the last delivery.
-        stops = self.world["stops"]
-        driver.pickup = min(stops, key=lambda s: math.hypot(s["x"] - driver.x, s["y"] - driver.y))
-        other = [s for s in stops if s["id"] != driver.pickup["id"]]
-        driver.destination = random.choice(other)
-        distance = math.hypot(driver.destination["x"] - driver.pickup["x"],
-                              driver.destination["y"] - driver.pickup["y"])
-        driver.reward = 100 + 10 * round(distance / 80)
-        driver.risky = driver.deliveries % 2 == 1
-        if driver.risky:
-            driver.reward *= 2
-        driver.job = str(uuid.uuid4())
-        driver.phase = "pickup"
+    def refill_cargo(self, exclude=None):
+        options = [s for s in self.pickup_stops if s["id"] not in self.ground_cargo and s["id"] != exclude]
+        count = GROUND_CARGO_COUNT - len(self.ground_cargo)
+        if len(options) == len(self.pickup_stops):
+            # Start the first room with one parcel within reach of the spawn.
+            dispatch = self.pickup_stops[0]
+            self.ground_cargo[dispatch["id"]] = dispatch
+            options.remove(dispatch)
+            count -= 1
+        for stop in random.sample(options, count):
+            self.ground_cargo[stop["id"]] = stop
+
+    def take_cargo(self, driver, pickup):
+        # Claim and refill in one event-loop turn, before any database operation.
+        del self.ground_cargo[pickup["id"]]
+        destination = random.choice(self.delivery_stops)
+        distance = math.hypot(destination["x"] - pickup["x"], destination["y"] - pickup["y"])
+        risky = driver.deliveries % 2 == 1
+        driver.cargo = {"destination": destination, "risky": risky,
+                        "reward": (100 + 10 * round(distance / 80)) * (2 if risky else 1),
+                        "job": str(uuid.uuid4())}
+        self.refill_cargo(exclude=pickup["id"])
 
     def allowed(self, x, y, radius):
         if not (radius <= x <= self.world["width"] - radius and
@@ -264,6 +299,8 @@ class Room:
         return True
 
     def move(self, d, dt):
+        if not d.hp:
+            return
         inp = d.controls
         forward = int(inp.get("up", False)) - int(inp.get("down", False))
         turn = int(inp.get("right", False)) - int(inp.get("left", False))
@@ -298,18 +335,26 @@ class Room:
         d.park()
 
     async def interact(self, d):
-        target = d.target
-        if math.hypot(target["x"] - d.x, target["y"] - d.y) <= INTERACTION_RADIUS:
-            if d.phase == "pickup":
-                d.phase = "dropoff"
-            else:
+        if not d.hp:
+            return
+        if d.cargo:
+            target = d.cargo["destination"]
+            if math.hypot(target["x"] - d.x, target["y"] - d.y) <= INTERACTION_RADIUS:
                 d.paying = True
                 try:
-                    d.score, d.deliveries = await asyncio.to_thread(pay_delivery, d.profile, d.job, d.reward)
+                    d.score, d.deliveries = await asyncio.to_thread(
+                        pay_delivery, d.profile, d.cargo["job"], d.cargo["reward"])
+                    d.cargo = None
                 finally:
                     d.paying = False
-                self.assign_job(d)
-            return
+                    if not d.hp:
+                        d.cargo = None
+                return
+        else:
+            pickup = min(self.ground_cargo.values(), key=lambda s: math.hypot(s["x"] - d.x, s["y"] - d.y))
+            if math.hypot(pickup["x"] - d.x, pickup["y"] - d.y) <= INTERACTION_RADIUS:
+                self.take_cargo(d, pickup)
+                return
         if d.mode == "foot":
             if math.hypot(d.car_x - d.x, d.car_y - d.y) <= 54:
                 d.x, d.y, d.angle = d.car_x, d.car_y, d.car_angle
@@ -325,6 +370,61 @@ class Room:
                 d.x, d.y, d.mode, d.speed = x, y, "foot", 0.0
                 break
 
+    def update_car(self, d, now):
+        if not d.hp:
+            if now >= d.respawn_at and not d.paying:
+                def clearance(spawn):
+                    return min((math.hypot(other.car_x - spawn["x"], other.car_y - spawn["y"])
+                                for other in self.drivers.values() if other.hp), default=0)
+                spawn = max(self.world["spawns"], key=clearance)
+                d.x, d.y, d.angle = spawn["x"], spawn["y"], spawn["angle"]
+                d.hp, d.weapon, d.mode, d.respawn_at = MAX_HP, "pistol", "car", 0
+                d.speed, d.spawn_shield_until = 0, now + 2
+                d.park()
+            return
+        if d.mode != "car":
+            return
+        for item in self.world["weaponSpawns"]:
+            if (self.weapon_ready_at.get(item["id"], 0) <= now
+                    and WEAPON_LEVELS.index(item["weapon"]) > WEAPON_LEVELS.index(d.weapon)
+                    and math.hypot(item["x"] - d.x, item["y"] - d.y) <= 29):
+                d.weapon = item["weapon"]
+                self.weapon_ready_at[item["id"]] = now + WEAPON_RESPAWN
+        if d.controls.get("fire") and now >= d.next_shot:
+            d.spawn_shield_until = 0
+            d.next_shot = now + SHOT_INTERVALS[d.weapon]
+            self.shots.append(Shot(d.id, d.x, d.y, d.angle))
+
+    def update_shots(self, dt, now):
+        active = []
+        for shot in self.shots:
+            distance = min(shot.remaining, 600 * dt)
+            steps = max(1, math.ceil(distance / 5))
+            dx = math.cos(shot.angle) * distance / steps
+            dy = math.sin(shot.angle) * distance / steps
+            targets = [d for d in self.drivers.values() if d.id != shot.owner and d.hp]
+            for _ in range(steps):
+                shot.x, shot.y = shot.x + dx, shot.y + dy
+                if not self.allowed(shot.x, shot.y, 0):
+                    break
+                hit = next((d for d in targets if math.hypot(d.car_x - shot.x, d.car_y - shot.y) <= 13), None)
+                if hit:
+                    if now >= hit.spawn_shield_until:
+                        hit.hp -= 1
+                        hit.hit_until = now + .18
+                        if not hit.hp:
+                            hit.x, hit.y, hit.angle = hit.car_x, hit.car_y, hit.car_angle
+                            hit.mode, hit.speed, hit.respawn_at = "wreck", 0, now + CAR_RESPAWN
+                            if not hit.paying:
+                                hit.cargo = None
+                            hit.notice = "Машина выбыла. Новая машина появится через 3 секунды."
+                    break
+            else:
+                shot.remaining -= distance
+                if shot.remaining > 0:
+                    active.append(shot)
+        self.shots = active
+
     async def tick(self):
         last = time.monotonic()
         while True:
@@ -334,14 +434,20 @@ class Room:
             last = now
             for d in self.drivers.values():
                 self.move(d, dt)
+                self.update_car(d, now)
+            self.update_shots(dt, now)
             for patrol in self.patrols:
                 patrol.update(self, dt, now)
-            positions = [driver.state() for driver in self.drivers.values()]
+            positions = [driver.state(now) for driver in self.drivers.values()]
             patrol_positions = [patrol.state() for patrol in self.patrols]
+            cargo = list(self.ground_cargo.values())
+            weapons = [item for item in self.world["weaponSpawns"]
+                       if self.weapon_ready_at.get(item["id"], 0) <= now]
+            shots = [{"x": round(shot.x, 1), "y": round(shot.y, 1), "angle": shot.angle}
+                     for shot in self.shots]
             for d in self.drivers.values():
                 d.latest = {"type": "state", "players": positions, "patrols": patrol_positions,
-                            "mission": {"phase": d.phase, "target": d.target["id"],
-                                        "reward": d.reward, "risky": d.risky}}
+                            "cargo": cargo, "weapons": weapons, "shots": shots, "mission": d.mission()}
                 d.updated.set()
 
     async def broadcast_to(self, driver):
@@ -396,7 +502,7 @@ class Room:
             spawn = self.world["spawns"][slot % len(self.world["spawns"])]
             driver = Driver(uuid.uuid4().hex[:12], name, profile_key(token), COLORS[slot],
                             spawn["x"], spawn["y"], spawn["angle"], score, deliveries, ws)
-            self.assign_job(driver)
+            driver.spawn_shield_until = time.monotonic() + 2
             self.drivers[driver.id] = driver
             self.pending.discard(key)
             await ws.send_json({"type": "welcome", "id": driver.id, "token": token})
