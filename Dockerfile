@@ -4,6 +4,10 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends python3 python3-psycopg2 python3-aiohttp \
     && rm -rf /var/lib/apt/lists/*
 
+RUN groupmod -g 1000 postgres \
+    && usermod -u 1000 -g postgres postgres \
+    && chown -R postgres:postgres /var/lib/postgresql /var/run/postgresql
+
 ENV PGHOST=/var/run/postgresql \
     PGUSER=postgres \
     PGDATABASE=portrun \
