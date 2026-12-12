@@ -71,16 +71,16 @@ async def play(base_url, receipt, resume):
                 world = await response.json()
             stops = {s["id"]: s for s in world["stops"]}
             assert mission is None and len(ground) == 3
-            start = stops["dispatch"]
-            assert start in ground
+            start = min(ground, key=lambda s: math.hypot(driver["x"] - s["x"], driver["y"] - s["y"]))
             assert math.hypot(driver["x"] - start["x"], driver["y"] - start["y"]) <= 52, (
-                "Run on an empty test server so the first driver starts at dispatch")
+                "Run on a freshly started server so a parcel is within reach")
             await pulse()
-            _, mission = await wait_for(lambda p, m: m["phase"] == "dropoff")
-            assert len(ground) == 3 and start not in ground
+            _, mission = await wait_for(lambda p, m: m and m["phase"] == "dropoff")
+            assert len(ground) == 3 and start["id"] not in {s["id"] for s in ground}
             reward = mission["reward"]
             target = stops[mission["target"]]
-            assert target["id"] in world["deliveryStops"] and target not in ground
+            assert target["id"] in world["deliveryStops"]
+            assert all(math.hypot(s["x"] - target["x"], s["y"] - target["y"]) >= 110 for s in ground)
             # Exit and re-enter the parked vehicle, then complete a route on foot.
             for mode in ("foot", "car", "foot"):
                 await pulse()
@@ -93,7 +93,8 @@ async def play(base_url, receipt, resume):
             await walk_axis("y", target["y"])
             await pulse()
             driver, _ = await wait_for(lambda p, m: p["deliveries"] == 1 and m is None)
-            assert len(ground) == 3 and target not in ground
+            assert len(ground) == 3
+            assert all(math.hypot(s["x"] - target["x"], s["y"] - target["y"]) >= 110 for s in ground)
             assert driver["score"] == reward and reward > 0
             profile.update(score=driver["score"], deliveries=driver["deliveries"])
             # Test receipt contains the bearer token; create a private file.

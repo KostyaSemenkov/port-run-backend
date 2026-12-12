@@ -16,6 +16,14 @@ def xy(point):
     return point["x"], point["y"]
 
 
+def check_access(world, point):
+    x, y = xy(point)
+    assert 12 <= x <= world["width"] - 12 and 12 <= y <= world["height"] - 12, point
+    for b in world["buildings"]:
+        assert not (b["x"] - 12 < x < b["x"] + b["w"] + 12 and
+                    b["y"] - 12 < y < b["y"] + b["h"] + 12), (point, b)
+
+
 def check_world(world):
     width, height = world["width"], world["height"]
     for axis, limit in (("roadsX", width), ("roadsY", height)):
@@ -28,15 +36,27 @@ def check_world(world):
     ids = {s["id"] for s in stops}
     deliveries = set(world["deliveryStops"])
     assert len(ids) == len(stops) and deliveries and deliveries <= ids
-    assert len(ids - deliveries) >= 4 and len({xy(s) for s in stops}) == len(stops)
+    assert len({xy(s) for s in stops}) == len(stops)
     assert len({xy(s) for s in spawns[:10]}) == 10
     assert sorted(s["weapon"] for s in weapons) == ["machinegun", "smg", "smg"]
-    for point in stops + spawns + weapons:
-        x, y = xy(point)
-        assert 12 <= x <= width - 12 and 12 <= y <= height - 12, point
-        for b in world["buildings"]:
-            assert not (b["x"] - 12 < x < b["x"] + b["w"] + 12 and
-                        b["y"] - 12 < y < b["y"] + b["h"] + 12), (point, b)
+    for point in stops + spawns:
+        check_access(world, point)
+
+
+def check_markers(world, cargo, weapons):
+    deliveries = [s for s in world["stops"] if s["id"] in world["deliveryStops"]]
+    assert len(cargo) == len({s["id"] for s in cargo}) == 3
+    assert all(s["name"] and s["id"] not in world["deliveryStops"] for s in cargo)
+    assert len(weapons) == 3
+    assert {(s["id"], s["weapon"]) for s in weapons} == {
+        (s["id"], s["weapon"]) for s in world["weaponSpawns"]}
+    assert len({xy(s) for s in cargo + weapons}) == 6
+    for point in cargo + weapons:
+        check_access(world, point)
+        dx = min(abs(x - point["x"]) for x in world["roadsX"])
+        dy = min(abs(y - point["y"]) for y in world["roadsY"])
+        assert min(dx, dy) <= world["roadWidth"] / 2, point
+        assert all(math.dist(xy(point), xy(s)) >= 110 for s in deliveries), point
 
 
 async def verify(base):
@@ -81,7 +101,7 @@ async def verify(base):
             assert world["id"] == key and world["name"]
             check_world(world)
         assert len({(tuple(w["roadsX"]), tuple(w["roadsY"])) for w in worlds.values()}) == 3
-        assert await get("/api/world") == worlds["port"]
+        assert (await get("/api/world"))["id"] == "port"
         for path in ("/api/world", "/ws"):
             async with http.get(base + path + "?map=unknown") as response:
                 assert response.status == 404, (path, response.status)
@@ -110,10 +130,9 @@ async def verify(base):
             ids = {reply["id"] for _, reply in group}
             assert len(ids) == 10
             states = await asyncio.wait_for(asyncio.gather(*(snapshot(ws, ids) for ws, _ in group)), 8)
-            cargo = states[0]["cargo"]
-            assert len({s["id"] for s in cargo}) == 3
-            assert all(s in world["stops"] and s["id"] not in world["deliveryStops"] for s in cargo)
-            assert all(s["cargo"] == cargo and s["weapons"] == world["weaponSpawns"] for s in states)
+            cargo, weapons = states[0]["cargo"], states[0]["weapons"]
+            check_markers(world, cargo, weapons)
+            assert all(s["cargo"] == cargo and s["weapons"] == weapons for s in states)
             starts = {p["id"]: xy(p) for p in states[0]["players"]}
             assert set(starts.values()) == {xy(s) for s in world["spawns"][:10]}, key
             first = starts[group[0][1]["id"]]

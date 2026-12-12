@@ -79,9 +79,9 @@
   ],
   "deliveryStops": ["weather", "aurora", "docks", "servers", "pad"],
   "weaponSpawns": [
-    {"id": "smg-ice", "weapon": "smg", "x": 650, "y": 768},
-    {"id": "smg-snow", "weapon": "smg", "x": 1932, "y": 1152},
-    {"id": "mg-pole", "weapon": "machinegun", "x": 2390, "y": 185}
+    {"id": "smg-ice", "weapon": "smg"},
+    {"id": "smg-snow", "weapon": "smg"},
+    {"id": "mg-pole", "weapon": "machinegun"}
   ],
   "spawns": [
     {"x": 1270, "y": 730, "angle": 0},

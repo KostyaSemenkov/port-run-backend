@@ -8,6 +8,7 @@ import random
 import secrets
 import time
 import uuid
+from collections import deque
 from contextlib import closing, suppress
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -22,6 +23,7 @@ WORLD_FILES = ("world.json", "neon.json", "polar.json")
 TICK = 1 / 20
 INTERACTION_RADIUS = 52
 GROUND_CARGO_COUNT = 3
+ITEM_GAP = 175
 MAX_HP = 4
 SHOT_INTERVALS = {"pistol": .50, "smg": .25, "machinegun": .125}
 WEAPON_LEVELS = tuple(SHOT_INTERVALS)
@@ -261,12 +263,10 @@ class Room:
         self.pending = set()
         self.active_profiles = active_profiles if active_profiles is not None else set()
         delivery_ids = set(world["deliveryStops"])
-        self.pickup_stops = [s for s in world["stops"] if s["id"] not in delivery_ids]
         self.delivery_stops = [s for s in world["stops"] if s["id"] in delivery_ids]
-        self.ground_cargo = {}
-        self.weapon_ready_at = {}
-        self.shots = []
-        self.refill_cargo()
+        self.sites = self.street_sites()
+        self.recent_sites = deque(maxlen=8)
+        self.reset_items()
         xs, ys = world["roadsX"], world["roadsY"]
         loops = [
             [(xs[0], ys[1]), (xs[3], ys[1]), (xs[3], ys[-2]), (xs[0], ys[-2])],
@@ -274,28 +274,80 @@ class Room:
         ]
         self.patrols = [Patrol(f"patrol-{i+1}", loop) for i, loop in enumerate(loops)]
 
-    def refill_cargo(self, exclude=None):
-        options = [s for s in self.pickup_stops if s["id"] not in self.ground_cargo and s["id"] != exclude]
-        count = GROUND_CARGO_COUNT - len(self.ground_cargo)
-        if len(options) == len(self.pickup_stops):
-            # Start the first room with one parcel within reach of the spawn.
-            dispatch = self.pickup_stops[0]
-            self.ground_cargo[dispatch["id"]] = dispatch
-            options.remove(dispatch)
-            count -= 1
-        for stop in random.sample(options, count):
-            self.ground_cargo[stop["id"]] = stop
+    def street_sites(self):
+        # Stay between junctions, away from dead ends and delivery circles.
+        xs, ys = self.world["roadsX"], self.world["roadsY"]
+        points = {(x + offset, y) for x in xs for y in range(ys[0], ys[-1]+1, 50)
+                  for offset in (-22, 22)}
+        points.update((x, y + offset) for y in ys for x in range(xs[0], xs[-1]+1, 50)
+                      for offset in (-22, 22))
+        keep_clear = self.delivery_stops + self.world["spawns"] + self.world.get("plaques", [])
+        return [(x, y) for x, y in sorted(points) if self.allowed(x, y, 32)
+                and all(math.hypot(x-p["x"], y-p["y"]) >= 140 for p in keep_clear)]
+
+    def sector(self, x, y):
+        return chr(65 + x * 8 // self.world["width"]) + str(1 + y * 6 // self.world["height"])
+
+    def new_site(self):
+        occupied = [(p["x"], p["y"]) for p in (*self.ground_cargo.values(), *self.weapons.values())]
+        occupied.extend(self.recent_sites)
+        sectors = {self.sector(x, y) for x, y in occupied}
+        for x, y in random.sample(self.sites, len(self.sites)):
+            if self.sector(x, y) in sectors:
+                continue
+            if any(math.hypot(x-px, y-py) < ITEM_GAP for px, py in occupied):
+                continue
+            if any(min(math.hypot(x-d.x, y-d.y), math.hypot(x-d.car_x, y-d.car_y)) < 100
+                   for d in self.drivers.values()):
+                continue
+            return x, y
+        raise RuntimeError("No free street for a pickup")
+
+    def reset_items(self):
+        self.ground_cargo = {}
+        self.weapons = {}
+        self.weapon_ready_at = {}
+        self.shots = []
+        # Leave one starter parcel within reach, with space for the cars beside it.
+        start = self.world["spawns"][0]
+        angle = math.pi + random.uniform(-.75, .45)
+        r = random.randint(40, INTERACTION_RADIUS - 1)
+        self.add_parcel(round(start["x"] + r * math.cos(angle)), round(start["y"] + r * math.sin(angle)))
+        for _ in range(GROUND_CARGO_COUNT - 1):
+            self.add_parcel(*self.new_site())
+        for spec in self.world["weaponSpawns"]:
+            x, y = self.new_site()
+            self.weapons[spec["id"]] = dict(spec, x=x, y=y)
+
+    def add_parcel(self, x, y):
+        key = uuid.uuid4().hex[:12]
+        self.ground_cargo[key] = {"id": key, "x": x, "y": y, "name": "Сектор " + self.sector(x, y)}
+
+    def respawn_items(self, now):
+        for key, ready_at in list(self.weapon_ready_at.items()):
+            if now >= ready_at:
+                # The hidden marker still reserves its old location until moved.
+                x, y = self.new_site()
+                old = self.weapons[key]
+                self.recent_sites.append((old["x"], old["y"]))
+                self.weapons[key] = dict(old, x=x, y=y)
+                del self.weapon_ready_at[key]
+
+    def visible_weapons(self):
+        return [v for k, v in self.weapons.items() if k not in self.weapon_ready_at]
 
     def take_cargo(self, driver, pickup):
         # Claim and refill in one event-loop turn, before any database operation.
+        x, y = self.new_site()
         del self.ground_cargo[pickup["id"]]
+        self.recent_sites.append((pickup["x"], pickup["y"]))
         destination = random.choice(self.delivery_stops)
         distance = math.hypot(destination["x"] - pickup["x"], destination["y"] - pickup["y"])
         risky = driver.deliveries % 2 == 1
         driver.cargo = {"destination": destination, "risky": risky,
                         "reward": (100 + 10 * round(distance / 80)) * (2 if risky else 1),
                         "job": str(uuid.uuid4())}
-        self.refill_cargo(exclude=pickup["id"])
+        self.add_parcel(x, y)
 
     def allowed(self, x, y, radius):
         if not (radius <= x <= self.world["width"] - radius and
@@ -415,8 +467,8 @@ class Room:
             return
         if d.mode != "car":
             return
-        for item in self.world["weaponSpawns"]:
-            if (self.weapon_ready_at.get(item["id"], 0) <= now
+        for item in self.weapons.values():
+            if (item["id"] not in self.weapon_ready_at
                     and WEAPON_LEVELS.index(item["weapon"]) > WEAPON_LEVELS.index(d.weapon)
                     and math.hypot(item["x"] - d.x, item["y"] - d.y) <= 29):
                 d.weapon = item["weapon"]
@@ -464,8 +516,8 @@ class Room:
             dt = min(now - last, .09)
             last = now
             if not self.drivers:
-                self.shots.clear()
                 continue
+            self.respawn_items(now)
             for d in self.drivers.values():
                 self.move(d, dt)
                 self.update_car(d, now)
@@ -475,8 +527,7 @@ class Room:
             positions = [driver.state(now) for driver in self.drivers.values()]
             patrol_positions = [patrol.state() for patrol in self.patrols]
             cargo = list(self.ground_cargo.values())
-            weapons = [item for item in self.world["weaponSpawns"]
-                       if self.weapon_ready_at.get(item["id"], 0) <= now]
+            weapons = self.visible_weapons()
             shots = [{"x": round(shot.x, 1), "y": round(shot.y, 1), "angle": shot.angle}
                      for shot in self.shots]
             for d in self.drivers.values():
@@ -574,6 +625,10 @@ class Room:
             self.active_profiles.discard(reservation)
             if driver:
                 self.drivers.pop(driver.id, None)
+                if not self.drivers:
+                    self.recent_sites.extend((p["x"], p["y"]) for p in
+                                             (*self.ground_cargo.values(), *self.weapons.values()))
+                    self.reset_items()
             if writer:
                 writer.cancel()
                 with suppress(asyncio.CancelledError):
@@ -607,7 +662,8 @@ def application():
                                   "capacity": CAPACITY, "maps": maps})
 
     async def map_data(request):
-        return web.json_response(select_room(request).world)
+        room = select_room(request)
+        return web.json_response(dict(room.world, weaponSpawns=room.visible_weapons()))
 
     async def websocket(request):
         return await select_room(request).websocket(request)
