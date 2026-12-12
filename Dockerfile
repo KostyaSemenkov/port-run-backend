@@ -17,7 +17,7 @@ ENV PGHOST=/var/run/postgresql \
     PYTHONDONTWRITEBYTECODE=1
 
 WORKDIR /app
-COPY server.py world.json ./
+COPY server.py world.json neon.json polar.json ./
 COPY entrypoint.sh /usr/local/bin/start-game
 
 USER postgres
