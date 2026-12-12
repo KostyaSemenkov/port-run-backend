@@ -17,6 +17,8 @@ from aiohttp import WSMsgType, web
 
 
 CAPACITY = 10
+DEFAULT_MAP = "port"
+WORLD_FILES = ("world.json", "neon.json", "polar.json")
 TICK = 1 / 20
 INTERACTION_RADIUS = 52
 GROUND_CARGO_COUNT = 3
@@ -118,6 +120,7 @@ class Driver:
     car_y: float = field(init=False)
     car_angle: float = field(init=False)
     speed: float = 0.0
+    steering: float = 0.0
     mode: str = "car"
     controls: dict = field(default_factory=dict)
     cargo: dict | None = None
@@ -252,10 +255,11 @@ class Patrol:
 
 
 class Room:
-    def __init__(self, world):
+    def __init__(self, world, active_profiles=None):
         self.world = world
         self.drivers = {}
         self.pending = set()
+        self.active_profiles = active_profiles if active_profiles is not None else set()
         delivery_ids = set(world["deliveryStops"])
         self.pickup_stops = [s for s in world["stops"] if s["id"] not in delivery_ids]
         self.delivery_stops = [s for s in world["stops"] if s["id"] in delivery_ids]
@@ -321,19 +325,40 @@ class Room:
                 d.y -= forward * step
             return
 
+        # A tap makes a small correction. Build up steering during a held turn,
+        # release quickly, and never steer the old way after changing direction.
+        if turn * d.steering < 0:
+            d.steering = 0.0
+        step = dt / (.24 if turn else .075)
+        d.steering += max(-step, min(step, turn - d.steering))
         if inp.get("brake") or not forward:
             drag = 540 if inp.get("brake") else 55
             d.speed = math.copysign(max(0.0, abs(d.speed) - drag * dt), d.speed)
         else:
-            d.speed = max(-110, min(275, d.speed + forward * 200 * dt))
+            # Ease off the throttle only on committed turns so a street corner
+            # stays reachable without having to operate the brake separately.
+            limit = 275 - 85 * max(0, 2 * abs(d.steering) - 1)
+            if forward > 0 and d.speed > limit:
+                d.speed = max(limit, d.speed - 230 * dt)
+            else:
+                d.speed = max(-110, min(limit, d.speed + forward * 200 * dt))
         if abs(d.speed) < .1:
+            d.steering = 0.0
             return
-        steer = min(1.0, abs(d.speed) / 45)
-        d.angle = (d.angle + turn * math.copysign(2.55 * steer, d.speed) * dt) % math.tau
+        speed = abs(d.speed)
+        turn_rate = (1.95 - .30 * speed / 275) * min(1.0, speed / 65)
+        d.angle = (d.angle + d.steering * math.copysign(turn_rate, d.speed) * dt) % math.tau
         next_x = d.x + math.cos(d.angle) * d.speed * dt
         next_y = d.y + math.sin(d.angle) * d.speed * dt
         if self.allowed(next_x, next_y, 12):
             d.x, d.y = next_x, next_y
+        elif abs(next_x - d.x) > abs(next_y - d.y) and self.allowed(next_x, d.y, 12):
+            # A glancing scrape should let the driver steer away from the wall.
+            d.x = next_x
+            d.speed *= .9
+        elif abs(next_y - d.y) > abs(next_x - d.x) and self.allowed(d.x, next_y, 12):
+            d.y = next_y
+            d.speed *= .9
         else:
             d.speed = 0.0
         d.park()
@@ -371,6 +396,7 @@ class Room:
             y = d.y + 25 * math.sin(d.angle + offset)
             if self.allowed(x, y, 6):
                 d.park()
+                d.steering = 0.0
                 d.x, d.y, d.mode, d.speed = x, y, "foot", 0.0
                 break
 
@@ -383,6 +409,7 @@ class Room:
                 spawn = max(self.world["spawns"], key=clearance)
                 d.x, d.y, d.angle = spawn["x"], spawn["y"], spawn["angle"]
                 d.hp, d.weapon, d.mode, d.respawn_at = MAX_HP, "pistol", "car", 0
+                d.steering = 0.0
                 d.speed, d.spawn_shield_until = 0, now + 2
                 d.park()
             return
@@ -436,6 +463,9 @@ class Room:
             now = time.monotonic()
             dt = min(now - last, .09)
             last = now
+            if not self.drivers:
+                self.shots.clear()
+                continue
             for d in self.drivers.values():
                 self.move(d, dt)
                 self.update_car(d, now)
@@ -496,10 +526,11 @@ class Room:
             if len(self.drivers) + len(self.pending) >= CAPACITY:
                 return await reject("full", "Все 10 мест заняты. Попробуйте позже.")
             key = profile_key(token or secrets.token_urlsafe(32))
-            if key in self.pending or any(d.profile == key for d in self.drivers.values()):
+            if key in self.active_profiles:
                 return await reject("in_use", "Этот профиль уже в городе.")
             reservation = key
             self.pending.add(key)
+            self.active_profiles.add(key)
             token, score, deliveries = await asyncio.to_thread(open_profile, token, name)
             occupied = {d.color for d in self.drivers.values()}
             slot = next(i for i, color in enumerate(COLORS) if color not in occupied)
@@ -509,7 +540,12 @@ class Room:
             driver.spawn_shield_until = time.monotonic() + 2
             self.drivers[driver.id] = driver
             self.pending.discard(key)
-            await ws.send_json({"type": "welcome", "id": driver.id, "token": token})
+            # open_profile issues a fresh key for a new or expired profile.
+            self.active_profiles.discard(key)
+            reservation = driver.profile
+            self.active_profiles.add(reservation)
+            await ws.send_json({"type": "welcome", "id": driver.id, "token": token,
+                                "map": self.world["id"]})
             writer = asyncio.create_task(self.broadcast_to(driver))
             async for msg in ws:
                 if msg.type != WSMsgType.TEXT:
@@ -535,6 +571,7 @@ class Room:
             pass
         finally:
             self.pending.discard(reservation)
+            self.active_profiles.discard(reservation)
             if driver:
                 self.drivers.pop(driver.id, None)
             if writer:
@@ -545,19 +582,35 @@ class Room:
 
 
 def application():
-    world = json.loads(Path(__file__).with_name("world.json").read_text(encoding="utf-8-sig"))
-    room = Room(world)
+    active_profiles = set()
+    rooms = {}
+    for filename in WORLD_FILES:
+        world = json.loads(Path(__file__).with_name(filename).read_text(encoding="utf-8-sig"))
+        rooms[world["id"]] = Room(world, active_profiles)
     app = web.Application()
 
-    async def health(_request):
+    def select_room(request):
+        room = rooms.get(request.query.get("map", DEFAULT_MAP))
+        if room is None:
+            raise web.HTTPNotFound(text="Карта не найдена")
+        return room
+
+    async def health(request):
+        room = select_room(request)
         try:
             await asyncio.to_thread(probe_db)
         except psycopg2.Error:
             return web.json_response({"status": "unavailable"}, status=503)
-        return web.json_response({"status": "ok", "online": len(room.drivers), "capacity": CAPACITY})
+        maps = [{"id": key, "name": r.world["name"], "online": len(r.drivers), "capacity": CAPACITY}
+                for key, r in rooms.items()]
+        return web.json_response({"status": "ok", "online": len(room.drivers),
+                                  "capacity": CAPACITY, "maps": maps})
 
-    async def map_data(_request):
-        return web.json_response(world)
+    async def map_data(request):
+        return web.json_response(select_room(request).world)
+
+    async def websocket(request):
+        return await select_room(request).websocket(request)
 
     async def leaderboard(_request):
         try:
@@ -567,22 +620,22 @@ def application():
 
     async def simulation(_app):
         await asyncio.to_thread(initialize_db)
-        task = asyncio.create_task(room.tick())
+        tasks = [asyncio.create_task(room.tick()) for room in rooms.values()]
         try:
             yield
         finally:
-            task.cancel()
-            with suppress(asyncio.CancelledError):
-                await task
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
 
     async def shutdown(_app):
-        await asyncio.gather(*(d.ws.close(code=1001) for d in list(room.drivers.values())),
+        await asyncio.gather(*(d.ws.close(code=1001) for room in rooms.values() for d in room.drivers.values()),
                              return_exceptions=True)
 
     app.router.add_get("/api/health", health)
     app.router.add_get("/api/world", map_data)
     app.router.add_get("/api/leaderboard", leaderboard)
-    app.router.add_get("/ws", room.websocket)
+    app.router.add_get("/ws", websocket)
     app.cleanup_ctx.append(simulation)
     app.on_shutdown.append(shutdown)
     return app
