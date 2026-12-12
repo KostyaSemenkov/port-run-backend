@@ -2,6 +2,11 @@
   "id": "port",
   "name": "Портовый район",
   "preview": {"x":318,"y":540},
+  "plaques": [
+    {"x":1068,"y":858,"title":"ЗОНА ДЕПЛОЯ","caption":"WORKFLOW STUDIO","message":"Контейнер с грузом запущен. Обратно на склад только через откат."},
+    {"x":83,"y":527,"title":"ПОРТ 8080","caption":"ПРИЧАЛ ОТКРЫТ","message":"Порт 8080 открыт. Швартуйтесь. HTTPS на соседнем причале."},
+    {"x":1760,"y":903,"title":"СКЛАД РЕПЛИК","caption":"ГРУЗ В КОНТЕЙНЕРЕ","message":"Контейнер доставлен в контейнер. Оркестратор просил не уточнять."}
+  ],
   "width": 2400,
   "height": 1800,
   "roadsX": [200,600,1000,1400,1800,2200],
@@ -93,9 +98,9 @@
   ],
   "deliveryStops": ["customs", "rail", "market", "arcade", "kiosk"],
   "weaponSpawns": [
-    {"id":"smg-north","weapon":"smg","x":1000,"y":540},
-    {"id":"smg-west","weapon":"smg","x":600,"y":900},
-    {"id":"mg-east","weapon":"machinegun","x":1800,"y":1260}
+    {"id":"smg-north","weapon":"smg"},
+    {"id":"smg-west","weapon":"smg"},
+    {"id":"mg-east","weapon":"machinegun"}
   ],
   "spawns": [
     {"x":980,"y":874,"angle":0},

@@ -13,7 +13,8 @@ class SteeringTests(unittest.TestCase):
     def setUp(self):
         self.room = Room({"width": 1500, "height": 1500, "buildings": [],
                           "roadsX": [100, 400, 800, 1200], "roadsY": [100, 600, 1100],
-                          "deliveryStops": [], "stops": [{"id": i} for i in range(5)]})
+                          "deliveryStops": [], "stops": [], "weaponSpawns": [],
+                          "spawns": [{"x": 400, "y": 600}]})
         self.car = Driver("1", "Test", "p", "red", 600, 600, 0, 0, 0, None)
 
     def drive(self, ticks, **buttons):

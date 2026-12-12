@@ -80,9 +80,9 @@
   ],
   "deliveryStops": ["boulevard","ramen","quay","club","night"],
   "weaponSpawns": [
-    {"id":"smg-market","weapon":"smg","x":2035,"y":1410},
-    {"id":"smg-arcade","weapon":"smg","x":535,"y":480},
-    {"id":"mg-north","weapon":"machinegun","x":1470,"y":175}
+    {"id":"smg-market","weapon":"smg"},
+    {"id":"smg-arcade","weapon":"smg"},
+    {"id":"mg-north","weapon":"machinegun"}
   ],
   "spawns": [
     {"x":1470,"y":910,"angle":0},
